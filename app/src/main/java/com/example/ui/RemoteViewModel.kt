@@ -36,7 +36,9 @@ data class RemoteUiState(
     val savedDevices: List<TvDevice> = emptyList(),
     val typedHistory: List<String> = emptyList(),
     val wifiScanning: Boolean = false,
+    val wifiScanProgress: Float = 0f,
     val wifiDiscovered: List<TvDevice> = emptyList(),
+    val wifiDiagnostic: String? = null,
     val localIp: String? = null,
     val btHasPermissions: Boolean = false,
     val btEnabled: Boolean = false,
@@ -45,6 +47,7 @@ data class RemoteUiState(
     val btScanning: Boolean = false,
     val btPaired: List<TvDevice> = emptyList(),
     val btDiscovered: List<TvDevice> = emptyList(),
+    val btError: String? = null,
     val isNumpadVisible: Boolean = false,
     val ledPulseCounter: Int = 0,
     val lastCommandLabel: String = ""
@@ -71,9 +74,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.Connected(event.device, "Bluetooth HID"),
-                        selectedConnectionMode = ConnectionMode.BLUETOOTH
+                        selectedConnectionMode = ConnectionMode.BLUETOOTH,
+                        btError = null
                     )
                 }
+                emitMessage("${event.device.name} কানেক্ট হয়েছে!")
                 viewModelScope.launch {
                     prefsRepo.saveDevice(event.device)
                     prefsRepo.updatePreferredMode(ConnectionMode.BLUETOOTH)
@@ -90,8 +95,14 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             }
             is BluetoothHidManager.BluetoothEvent.Error -> {
                 _uiState.update {
-                    it.copy(connectionState = ConnectionState.Error(event.message, ConnectionMode.BLUETOOTH))
+                    it.copy(
+                        connectionState = ConnectionState.Error(event.message, ConnectionMode.BLUETOOTH),
+                        btError = event.message
+                    )
                 }
+                emitMessage(event.message)
+            }
+            is BluetoothHidManager.BluetoothEvent.StatusMessage -> {
                 emitMessage(event.message)
             }
         }
@@ -115,9 +126,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.Connected(event.device, event.detail),
-                        selectedConnectionMode = ConnectionMode.WIFI
+                        selectedConnectionMode = ConnectionMode.WIFI,
+                        wifiDiagnostic = null
                     )
                 }
+                emitMessage("${event.device.name} Wi-Fi-তে কানেক্ট হয়েছে!")
                 viewModelScope.launch {
                     prefsRepo.saveDevice(event.device)
                     prefsRepo.updatePreferredMode(ConnectionMode.WIFI)
@@ -134,8 +147,15 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             }
             is WifiTvRemoteManager.WifiEvent.Error -> {
                 _uiState.update {
-                    it.copy(connectionState = ConnectionState.Error(event.message, ConnectionMode.WIFI))
+                    it.copy(
+                        connectionState = ConnectionState.Error(event.message, ConnectionMode.WIFI),
+                        wifiDiagnostic = event.message
+                    )
                 }
+                emitMessage(event.message)
+            }
+            is WifiTvRemoteManager.WifiEvent.Diagnostic -> {
+                _uiState.update { it.copy(wifiDiagnostic = event.message) }
                 emitMessage(event.message)
             }
         }
@@ -178,8 +198,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            wifiManager.scanProgress.collect { progress ->
+                _uiState.update { it.copy(wifiScanProgress = progress) }
+            }
+        }
+        viewModelScope.launch {
             wifiManager.discoveredDevices.collect { list ->
                 _uiState.update { it.copy(wifiDiscovered = list) }
+            }
+        }
+        viewModelScope.launch {
+            wifiManager.lastDiagnostic.collect { diag ->
+                _uiState.update { it.copy(wifiDiagnostic = diag) }
             }
         }
         viewModelScope.launch {
@@ -217,6 +247,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(btDiscovered = found) }
             }
         }
+        viewModelScope.launch {
+            bluetoothManager.lastError.collect { err ->
+                _uiState.update { it.copy(btError = err) }
+            }
+        }
     }
 
     fun selectTab(tab: NavTab) {
@@ -239,6 +274,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun requiredBluetoothPermissions(): Array<String> = bluetoothManager.requiredPermissions()
     fun createEnableBluetoothIntent(): Intent = bluetoothManager.createEnableBluetoothIntent()
     fun createDiscoverableIntent(): Intent = bluetoothManager.createDiscoverableIntent()
+    fun createBluetoothSettingsIntent(): Intent = bluetoothManager.createBluetoothSettingsIntent()
 
     fun onBluetoothPermissionsResult() {
         bluetoothManager.refreshPermissionsAndState()
@@ -250,6 +286,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             wifiManager.startScan()
         }
+    }
+
+    fun probeWifiIp(ip: String) {
+        wifiManager.probeIpAddress(ip)
+    }
+
+    fun clearWifiDiagnostic() {
+        wifiManager.clearDiagnostic()
+    }
+
+    fun clearBtError() {
+        bluetoothManager.clearError()
     }
 
     fun toggleBluetoothScan() {
@@ -287,7 +335,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             address = cleanIp,
             port = port,
             serviceType = "Manual Wi-Fi",
-            macAddress = mac.trim()
+            macAddress = mac.trim(),
+            isTvLikely = true
         )
         connectDevice(device)
     }
@@ -355,7 +404,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 val ok = wifiManager.sendAppLaunch(app.deepLink)
                 if (!ok) emitMessage("${app.label}: ${s.commandSent}")
             } else {
-                // Over BT HID, open search and type the app name so the user can launch it fast
                 bluetoothManager.sendKey(RemoteKey.VOICE_SEARCH)
                 delay(280)
                 bluetoothManager.sendText(app.label)
@@ -431,7 +479,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 bluetoothManager.sendMouseReport(0, scaledX, scaledY, 0)
             }
         } else {
-            // Wi-Fi mode: translate smooth swipes into D-Pad steps
             val threshold = (90f / sens).coerceIn(34f, 110f)
             touchAccumX += dx
             touchAccumY += dy
@@ -489,7 +536,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Settings updates
     fun setLanguage(language: AppLanguage) {
         viewModelScope.launch { prefsRepo.updateLanguage(language) }
     }

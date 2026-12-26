@@ -31,7 +31,10 @@ data class TvDevice(
     val port: Int = 6466,
     val serviceType: String = "",
     val isPaired: Boolean = false,
-    val macAddress: String = ""
+    val macAddress: String = "",
+    val openPorts: List<Int> = emptyList(),
+    val isTvLikely: Boolean = false,
+    val supportsRemoteV2: Boolean = true
 )
 
 sealed interface ConnectionState {

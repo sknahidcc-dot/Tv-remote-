@@ -3,6 +3,7 @@ package com.example.transport
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHidDevice
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
@@ -14,14 +15,19 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.data.ConnectionMode
 import com.example.data.RemoteKey
 import com.example.data.TvDevice
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
 enum class HidProfileStatus {
@@ -39,8 +45,10 @@ class BluetoothHidManager(
         data class Connected(val device: TvDevice) : BluetoothEvent
         data class Disconnected(val deviceName: String?) : BluetoothEvent
         data class Error(val message: String) : BluetoothEvent
+        data class StatusMessage(val message: String) : BluetoothEvent
     }
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
 
@@ -62,8 +70,12 @@ class BluetoothHidManager(
     private val _discoveredDevices = MutableStateFlow<List<TvDevice>>(emptyList())
     val discoveredDevices: StateFlow<List<TvDevice>> = _discoveredDevices.asStateFlow()
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
     private var hidDevice: BluetoothHidDevice? = null
     private var connectedBtDevice: BluetoothDevice? = null
+    private var pendingConnectDevice: BluetoothDevice? = null
     private var isAppRegistered = false
     private var receiverRegistered = false
     private val executor = Executors.newSingleThreadExecutor()
@@ -76,39 +88,72 @@ class BluetoothHidManager(
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                     _isBluetoothEnabled.value = (state == BluetoothAdapter.STATE_ON)
                     if (state == BluetoothAdapter.STATE_ON) {
+                        _lastError.value = null
                         refreshPermissionsAndState()
                         initHidProfile()
                     } else if (state == BluetoothAdapter.STATE_OFF) {
                         _isScanning.value = false
                         connectedBtDevice = null
+                        pendingConnectDevice = null
                     }
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_STARTED -> {
                     _isScanning.value = true
+                    _lastError.value = null
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
                     _isScanning.value = false
                 }
                 BluetoothDevice.ACTION_FOUND -> {
                     if (!hasConnectPermission()) return
-                    val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                    }
-                    if (device != null) {
-                        val tv = device.toTvDevice(isPaired = device.bondState == BluetoothDevice.BOND_BONDED)
-                        val existing = _discoveredDevices.value.toMutableList()
-                        if (existing.none { it.address == tv.address }) {
-                            existing.add(tv)
-                            // Prioritize TV-like names (Minister, Android, Smart, TV) at the top
-                            _discoveredDevices.value = existing.sortedByDescending { scoreTvLikelihood(it.name) }
+                    val device = getParcelableDevice(intent) ?: return
+                    val tv = device.toTvDevice(isPaired = device.bondState == BluetoothDevice.BOND_BONDED)
+                    val existing = _discoveredDevices.value.toMutableList()
+                    val existingIdx = existing.indexOfFirst { it.address == tv.address }
+                    if (existingIdx >= 0) {
+                        // Update name if the earlier broadcast didn't include it yet
+                        if (existing[existingIdx].name.startsWith("Bluetooth Device") &&
+                            !tv.name.startsWith("Bluetooth Device")
+                        ) {
+                            existing[existingIdx] = tv
+                            _discoveredDevices.value = sortDevices(existing)
                         }
+                    } else {
+                        existing.add(tv)
+                        _discoveredDevices.value = sortDevices(existing)
                     }
                 }
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    if (!hasConnectPermission()) return
+                    val device = getParcelableDevice(intent) ?: return
+                    val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                    val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
                     refreshPairedDevices()
+
+                    val isTarget = pendingConnectDevice?.address == device.address
+                    when (bondState) {
+                        BluetoothDevice.BOND_BONDED -> {
+                            // Remove from discovered list since it's now in paired list
+                            _discoveredDevices.value = _discoveredDevices.value.filterNot { it.address == device.address }
+                            // Auto-connect HID immediately after bonding completes!
+                            if (isTarget || device.isLikelyTv()) {
+                                val tv = device.toTvDevice(isPaired = true)
+                                onConnectionEvent(BluetoothEvent.StatusMessage("পেয়ার সম্পন্ন! ${tv.name}-এ কানেক্ট হচ্ছে..."))
+                                scope.launch {
+                                    delay(700)
+                                    connectBondedDevice(device, tv)
+                                }
+                            }
+                        }
+                        BluetoothDevice.BOND_NONE -> {
+                            if (prevState == BluetoothDevice.BOND_BONDING && isTarget) {
+                                pendingConnectDevice = null
+                                val msg = "পেয়ারিং সম্পন্ন হয়নি। টিভিতে Confirm/Pair চাপে কি না চেক করুন অথবা \"টিভিতে দৃশ্যমান করুন\" ব্যবহার করুন।"
+                                _lastError.value = msg
+                                onConnectionEvent(BluetoothEvent.Error(msg))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -116,9 +161,21 @@ class BluetoothHidManager(
 
     private val hidCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         object : BluetoothHidDevice.Callback() {
+            @SuppressLint("MissingPermission")
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
                 isAppRegistered = registered
                 _hidStatus.value = if (registered) HidProfileStatus.READY else HidProfileStatus.INITIALIZING
+                if (registered) {
+                    _lastError.value = null
+                    // If a device was already waiting to connect while HID registered, connect now!
+                    val waiting = pendingConnectDevice
+                    if (waiting != null && hasConnectPermission() && waiting.bondState == BluetoothDevice.BOND_BONDED) {
+                        val tv = waiting.toTvDevice(isPaired = true)
+                        connectBondedDevice(waiting, tv)
+                    } else if (pluggedDevice != null && hasConnectPermission()) {
+                        checkAlreadyConnectedHidDevices()
+                    }
+                }
             }
 
             @SuppressLint("MissingPermission")
@@ -131,22 +188,34 @@ class BluetoothHidManager(
                         name = "Minister TV",
                         mode = ConnectionMode.BLUETOOTH,
                         address = device.address,
-                        isPaired = true
+                        isPaired = true,
+                        isTvLikely = true
                     )
                 }
                 when (state) {
                     BluetoothProfile.STATE_CONNECTING -> {
+                        _lastError.value = null
                         onConnectionEvent(BluetoothEvent.Connecting(tvDevice))
                     }
                     BluetoothProfile.STATE_CONNECTED -> {
                         connectedBtDevice = device
+                        pendingConnectDevice = null
+                        _lastError.value = null
                         onConnectionEvent(BluetoothEvent.Connected(tvDevice))
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
+                        val wasPending = pendingConnectDevice?.address == device.address
                         if (connectedBtDevice?.address == device.address) {
                             connectedBtDevice = null
                         }
-                        onConnectionEvent(BluetoothEvent.Disconnected(tvDevice.name))
+                        if (wasPending) {
+                            pendingConnectDevice = null
+                            val msg = "${tvDevice.name} Bluetooth HID রিমোট সংযোগ গ্রহণ করেনি। টিভি যদি শুধু স্পিকার/অডিও সাপোর্ট করে তবে Wi-Fi মোড ব্যবহার করুন।"
+                            _lastError.value = msg
+                            onConnectionEvent(BluetoothEvent.Error(msg))
+                        } else {
+                            onConnectionEvent(BluetoothEvent.Disconnected(tvDevice.name))
+                        }
                     }
                 }
             }
@@ -162,6 +231,7 @@ class BluetoothHidManager(
             ) {
                 hidDevice = proxy
                 registerHidApp()
+                checkAlreadyConnectedHidDevices()
             }
         }
 
@@ -186,16 +256,38 @@ class BluetoothHidManager(
         }
     }
 
+    fun clearError() {
+        _lastError.value = null
+    }
+
+    @SuppressLint("MissingPermission")
     fun refreshPermissionsAndState() {
         val granted = hasConnectPermission() && hasScanPermission()
         _hasPermissions.value = granted
         _isBluetoothEnabled.value = runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)
         if (granted) {
             refreshPairedDevices()
-            if (_isBluetoothEnabled.value && hidDevice == null) {
-                initHidProfile()
+            if (_isBluetoothEnabled.value) {
+                if (hidDevice == null) {
+                    initHidProfile()
+                } else if (!isAppRegistered) {
+                    registerHidApp()
+                } else {
+                    checkAlreadyConnectedHidDevices()
+                }
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun checkAlreadyConnectedHidDevices() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val hid = hidDevice ?: return
+        if (!hasConnectPermission()) return
+        val already = runCatching { hid.connectedDevices }.getOrDefault(emptyList())
+        val first = already.firstOrNull() ?: return
+        connectedBtDevice = first
+        onConnectionEvent(BluetoothEvent.Connected(first.toTvDevice(isPaired = true)))
     }
 
     fun requiredPermissions(): Array<String> {
@@ -233,31 +325,56 @@ class BluetoothHidManager(
 
     fun createDiscoverableIntent(): Intent {
         return Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)
+            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
         }
     }
+
+    fun createBluetoothSettingsIntent(): Intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
 
     @SuppressLint("MissingPermission")
     fun refreshPairedDevices() {
         val adapter = bluetoothAdapter ?: return
         if (!hasConnectPermission()) return
         val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-        _pairedDevices.value = bonded
-            .map { it.toTvDevice(isPaired = true) }
-            .sortedByDescending { scoreTvLikelihood(it.name) }
+        _pairedDevices.value = sortDevices(bonded.map { it.toTvDevice(isPaired = true) })
     }
 
     @SuppressLint("MissingPermission")
     fun startDiscovery() {
-        val adapter = bluetoothAdapter ?: return
-        if (!hasScanPermission() || !hasConnectPermission()) return
-        if (!adapter.isEnabled) return
+        val adapter = bluetoothAdapter ?: run {
+            _lastError.value = "এই ডিভাইসে Bluetooth নেই।"
+            return
+        }
+        if (!hasScanPermission() || !hasConnectPermission()) {
+            _lastError.value = "Bluetooth পারমিশন দিন।"
+            return
+        }
+        if (!adapter.isEnabled) {
+            _lastError.value = "প্রথমে ফোনের Bluetooth চালু করুন।"
+            return
+        }
+        _lastError.value = null
+        refreshPairedDevices()
         _discoveredDevices.value = emptyList()
+
         runCatching {
-            if (adapter.isDiscovering) adapter.cancelDiscovery()
-            adapter.startDiscovery()
-        }.onFailure {
+            if (adapter.isDiscovering) {
+                adapter.cancelDiscovery()
+            }
+            val started = adapter.startDiscovery()
+            if (started) {
+                _isScanning.value = true
+            } else {
+                _isScanning.value = false
+                val msg = "স্ক্যান শুরু করা যায়নি। ফোনের Location/GPS চালু করে বা Bluetooth Off→On করে আবার চেষ্টা করুন।"
+                _lastError.value = msg
+                onConnectionEvent(BluetoothEvent.Error(msg))
+            }
+        }.onFailure { e ->
             _isScanning.value = false
+            val msg = e.message ?: "Bluetooth স্ক্যান ব্যর্থ হয়েছে।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
         }
     }
 
@@ -320,57 +437,122 @@ class BluetoothHidManager(
     @SuppressLint("MissingPermission")
     fun connect(device: TvDevice) {
         val adapter = bluetoothAdapter ?: run {
-            onConnectionEvent(BluetoothEvent.Error("Bluetooth unavailable on this device"))
+            val msg = "এই ফোনে Bluetooth নেই।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
             return
         }
         if (!hasConnectPermission()) {
-            onConnectionEvent(BluetoothEvent.Error("Bluetooth permission missing"))
+            val msg = "প্রথমে Bluetooth পারমিশন দিন।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
             return
         }
         if (!adapter.isEnabled) {
-            onConnectionEvent(BluetoothEvent.Error("Please enable Bluetooth first"))
+            val msg = "প্রথমে Bluetooth চালু করুন।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
             return
         }
         stopDiscovery()
+        _lastError.value = null
 
         val btDevice = runCatching { adapter.getRemoteDevice(device.address) }.getOrNull() ?: run {
-            onConnectionEvent(BluetoothEvent.Error("Invalid Bluetooth address"))
+            val msg = "অবৈধ Bluetooth অ্যাড্রেস।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
             return
         }
+
+        pendingConnectDevice = btDevice
 
         if (btDevice.bondState != BluetoothDevice.BOND_BONDED) {
-            runCatching { btDevice.createBond() }
             onConnectionEvent(BluetoothEvent.Connecting(device))
+            onConnectionEvent(BluetoothEvent.StatusMessage("টিভিতে পেয়ারিং রিকোয়েস্ট পাঠানো হয়েছে..."))
+            val bonding = runCatching { btDevice.createBond() }.getOrDefault(false)
+            if (!bonding) {
+                pendingConnectDevice = null
+                val msg = "পেয়ার শুরু করা যায়নি। \"টিভিতে দৃশ্যমান করুন\" চেপে টিভির Settings → Remotes & Accessories থেকে ফোনটি সিলেক্ট করুন।"
+                _lastError.value = msg
+                onConnectionEvent(BluetoothEvent.Error(msg))
+            }
             return
         }
 
+        // Already bonded — ensure HID profile is ready and connect right away!
+        connectBondedDevice(btDevice, device)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectBondedDevice(btDevice: BluetoothDevice, tvDevice: TvDevice) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            onConnectionEvent(BluetoothEvent.Error("Bluetooth HID requires Android 9+"))
+            val msg = "Bluetooth HID রিমোটের জন্য Android 9+ প্রয়োজন।"
+            _lastError.value = msg
+            pendingConnectDevice = null
+            onConnectionEvent(BluetoothEvent.Error(msg))
             return
         }
 
-        val hid = hidDevice ?: run {
+        val hid = hidDevice
+        if (hid == null) {
             initHidProfile()
-            onConnectionEvent(BluetoothEvent.Error("HID profile initializing, try again in a moment"))
+            onConnectionEvent(BluetoothEvent.Connecting(tvDevice))
+            // Wait briefly for proxy callback (it will auto-connect pendingConnectDevice!)
+            scope.launch {
+                delay(2200)
+                if (hidDevice == null && pendingConnectDevice?.address == btDevice.address) {
+                    pendingConnectDevice = null
+                    val msg = "আপনার ফোনে Bluetooth HID প্রোফাইল চালু হয়নি। ফোনের Bluetooth Off→On করে চেষ্টা করুন অথবা Wi-Fi মোড ব্যবহার করুন।"
+                    _lastError.value = msg
+                    onConnectionEvent(BluetoothEvent.Error(msg))
+                }
+            }
             return
         }
 
         if (!isAppRegistered) {
             registerHidApp()
+            onConnectionEvent(BluetoothEvent.Connecting(tvDevice))
+            return
         }
-        onConnectionEvent(BluetoothEvent.Connecting(device))
+
+        // Check if already connected!
+        val currentState = runCatching { hid.getConnectionState(btDevice) }.getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
+        if (currentState == BluetoothProfile.STATE_CONNECTED) {
+            connectedBtDevice = btDevice
+            pendingConnectDevice = null
+            _lastError.value = null
+            onConnectionEvent(BluetoothEvent.Connected(tvDevice))
+            return
+        }
+
+        onConnectionEvent(BluetoothEvent.Connecting(tvDevice))
         runCatching {
             val started = hid.connect(btDevice)
             if (!started) {
-                onConnectionEvent(BluetoothEvent.Error("Could not initiate HID connection"))
+                // Retry once after brief re-register delay on stubborn stacks
+                scope.launch {
+                    delay(500)
+                    val retryOk = runCatching { hid.connect(btDevice) }.getOrDefault(false)
+                    if (!retryOk && connectedBtDevice?.address != btDevice.address) {
+                        pendingConnectDevice = null
+                        val msg = "${tvDevice.name}-এ কানেক্ট করা যায়নি। টিভি অন আছে কি না দেখুন, অথবা টিভির Settings → Remotes & Accessories থেকে ফোনটি আনপেয়ার করে আবার পেয়ার করুন।"
+                        _lastError.value = msg
+                        onConnectionEvent(BluetoothEvent.Error(msg))
+                    }
+                }
             }
         }.onFailure { e ->
-            onConnectionEvent(BluetoothEvent.Error(e.message ?: "Bluetooth connection failed"))
+            pendingConnectDevice = null
+            val msg = e.message ?: "Bluetooth কানেকশন ব্যর্থ হয়েছে।"
+            _lastError.value = msg
+            onConnectionEvent(BluetoothEvent.Error(msg))
         }
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        pendingConnectDevice = null
         val device = connectedBtDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && device != null && hasConnectPermission()) {
             runCatching { hidDevice?.disconnect(device) }
@@ -494,29 +676,64 @@ class BluetoothHidManager(
         receiverRegistered = true
     }
 
+    private fun getParcelableDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun BluetoothDevice.isLikelyTv(): Boolean {
+        val n = runCatching { name }.getOrNull().orEmpty().lowercase()
+        val devClass = runCatching { bluetoothClass?.deviceClass }.getOrNull() ?: -1
+        return "minister" in n || "tv" in n || "android" in n ||
+            devClass == BluetoothClass.Device.AUDIO_VIDEO_VIDEO_DISPLAY_AND_LOUDSPEAKER ||
+            devClass == BluetoothClass.Device.AUDIO_VIDEO_SET_TOP_BOX
+    }
+
     @SuppressLint("MissingPermission")
     private fun BluetoothDevice.toTvDevice(isPaired: Boolean): TvDevice {
         val safeName = runCatching { name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Bluetooth Device ($address)"
+        val devClass = runCatching { bluetoothClass?.deviceClass }.getOrNull() ?: -1
+        val majorClass = runCatching { bluetoothClass?.majorDeviceClass }.getOrNull() ?: -1
+        val tvLikely = isLikelyTv()
+        val typeLabel = when {
+            tvLikely -> "Smart TV • HID"
+            devClass == BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES ||
+                devClass == BluetoothClass.Device.AUDIO_VIDEO_LOUDSPEAKER ||
+                majorClass == BluetoothClass.Device.Major.AUDIO_VIDEO -> "Audio / Media"
+            majorClass == BluetoothClass.Device.Major.COMPUTER -> "Computer"
+            majorClass == BluetoothClass.Device.Major.PHONE -> "Phone"
+            else -> "Bluetooth HID"
+        }
         return TvDevice(
             id = "bt_$address",
             name = safeName,
             mode = ConnectionMode.BLUETOOTH,
             address = address,
             port = 0,
-            serviceType = "Bluetooth HID",
+            serviceType = typeLabel,
             isPaired = isPaired,
-            macAddress = address
+            macAddress = address,
+            isTvLikely = tvLikely
         )
     }
 
-    private fun scoreTvLikelihood(name: String): Int {
-        val lower = name.lowercase()
-        return when {
-            "minister" in lower -> 100
-            "android tv" in lower || "google tv" in lower -> 80
-            "smart tv" in lower || " tv" in lower || lower.startsWith("tv") -> 60
-            else -> 10
-        }
+    private fun sortDevices(list: List<TvDevice>): List<TvDevice> {
+        return list.sortedWith(
+            compareByDescending<TvDevice> {
+                val lower = it.name.lowercase()
+                when {
+                    "minister" in lower -> 100
+                    it.isTvLikely -> 80
+                    "smart" in lower -> 60
+                    else -> 10
+                }
+            }.thenBy { it.name.lowercase() }
+        )
     }
 
     private fun charToHid(ch: Char): Pair<Byte, Byte>? {
@@ -571,80 +788,76 @@ class BluetoothHidManager(
         private const val REPORT_ID_CONSUMER = 2
         private const val REPORT_ID_MOUSE = 3
 
-        // Composite USB HID Report Descriptor:
-        // Report 1 = Boot Keyboard (8 bytes)
-        // Report 2 = Consumer Control (2 bytes - Volume, Mute, Power, Home, Back, Media)
-        // Report 3 = Relative Mouse / Touchpad (4 bytes - buttons, dx, dy, wheel)
         private val HID_REPORT_DESCRIPTOR = byteArrayOf(
             // Keyboard
-            0x05.toByte(), 0x01.toByte(), // Usage Page (Generic Desktop)
-            0x09.toByte(), 0x06.toByte(), // Usage (Keyboard)
-            0xA1.toByte(), 0x01.toByte(), // Collection (Application)
+            0x05.toByte(), 0x01.toByte(),
+            0x09.toByte(), 0x06.toByte(),
+            0xA1.toByte(), 0x01.toByte(),
             0x85.toByte(), REPORT_ID_KEYBOARD.toByte(),
-            0x05.toByte(), 0x07.toByte(), // Usage Page (Key Codes)
-            0x19.toByte(), 0xE0.toByte(), // Usage Min (Left Ctrl)
-            0x29.toByte(), 0xE7.toByte(), // Usage Max (Right GUI)
-            0x15.toByte(), 0x00.toByte(), // Logical Min (0)
-            0x25.toByte(), 0x01.toByte(), // Logical Max (1)
-            0x75.toByte(), 0x01.toByte(), // Report Size (1)
-            0x95.toByte(), 0x08.toByte(), // Report Count (8)
-            0x81.toByte(), 0x02.toByte(), // Input (Data, Var, Abs)
-            0x95.toByte(), 0x01.toByte(), // Report Count (1)
-            0x75.toByte(), 0x08.toByte(), // Report Size (8)
-            0x81.toByte(), 0x01.toByte(), // Input (Const)
-            0x95.toByte(), 0x06.toByte(), // Report Count (6)
-            0x75.toByte(), 0x08.toByte(), // Report Size (8)
-            0x15.toByte(), 0x00.toByte(), // Logical Min (0)
-            0x25.toByte(), 0x65.toByte(), // Logical Max (101)
-            0x05.toByte(), 0x07.toByte(), // Usage Page (Key Codes)
-            0x19.toByte(), 0x00.toByte(), // Usage Min (0)
-            0x29.toByte(), 0x65.toByte(), // Usage Max (101)
-            0x81.toByte(), 0x00.toByte(), // Input (Data, Array)
-            0xC0.toByte(),                // End Collection
+            0x05.toByte(), 0x07.toByte(),
+            0x19.toByte(), 0xE0.toByte(),
+            0x29.toByte(), 0xE7.toByte(),
+            0x15.toByte(), 0x00.toByte(),
+            0x25.toByte(), 0x01.toByte(),
+            0x75.toByte(), 0x01.toByte(),
+            0x95.toByte(), 0x08.toByte(),
+            0x81.toByte(), 0x02.toByte(),
+            0x95.toByte(), 0x01.toByte(),
+            0x75.toByte(), 0x08.toByte(),
+            0x81.toByte(), 0x01.toByte(),
+            0x95.toByte(), 0x06.toByte(),
+            0x75.toByte(), 0x08.toByte(),
+            0x15.toByte(), 0x00.toByte(),
+            0x25.toByte(), 0x65.toByte(),
+            0x05.toByte(), 0x07.toByte(),
+            0x19.toByte(), 0x00.toByte(),
+            0x29.toByte(), 0x65.toByte(),
+            0x81.toByte(), 0x00.toByte(),
+            0xC0.toByte(),
 
             // Consumer Control
-            0x05.toByte(), 0x0C.toByte(), // Usage Page (Consumer)
-            0x09.toByte(), 0x01.toByte(), // Usage (Consumer Control)
-            0xA1.toByte(), 0x01.toByte(), // Collection (Application)
+            0x05.toByte(), 0x0C.toByte(),
+            0x09.toByte(), 0x01.toByte(),
+            0xA1.toByte(), 0x01.toByte(),
             0x85.toByte(), REPORT_ID_CONSUMER.toByte(),
-            0x19.toByte(), 0x00.toByte(), // Usage Min (0)
-            0x2A.toByte(), 0xFF.toByte(), 0x03.toByte(), // Usage Max (0x03FF)
-            0x15.toByte(), 0x00.toByte(), // Logical Min (0)
-            0x26.toByte(), 0xFF.toByte(), 0x03.toByte(), // Logical Max (0x03FF)
-            0x75.toByte(), 0x10.toByte(), // Report Size (16)
-            0x95.toByte(), 0x01.toByte(), // Report Count (1)
-            0x81.toByte(), 0x00.toByte(), // Input (Data, Array)
-            0xC0.toByte(),                // End Collection
+            0x19.toByte(), 0x00.toByte(),
+            0x2A.toByte(), 0xFF.toByte(), 0x03.toByte(),
+            0x15.toByte(), 0x00.toByte(),
+            0x26.toByte(), 0xFF.toByte(), 0x03.toByte(),
+            0x75.toByte(), 0x10.toByte(),
+            0x95.toByte(), 0x01.toByte(),
+            0x81.toByte(), 0x00.toByte(),
+            0xC0.toByte(),
 
             // Mouse / Touchpad
-            0x05.toByte(), 0x01.toByte(), // Usage Page (Generic Desktop)
-            0x09.toByte(), 0x02.toByte(), // Usage (Mouse)
-            0xA1.toByte(), 0x01.toByte(), // Collection (Application)
+            0x05.toByte(), 0x01.toByte(),
+            0x09.toByte(), 0x02.toByte(),
+            0xA1.toByte(), 0x01.toByte(),
             0x85.toByte(), REPORT_ID_MOUSE.toByte(),
-            0x09.toByte(), 0x01.toByte(), // Usage (Pointer)
-            0xA1.toByte(), 0x00.toByte(), // Collection (Physical)
-            0x05.toByte(), 0x09.toByte(), // Usage Page (Buttons)
-            0x19.toByte(), 0x01.toByte(), // Usage Min (Button 1)
-            0x29.toByte(), 0x03.toByte(), // Usage Max (Button 3)
-            0x15.toByte(), 0x00.toByte(), // Logical Min (0)
-            0x25.toByte(), 0x01.toByte(), // Logical Max (1)
-            0x95.toByte(), 0x03.toByte(), // Report Count (3)
-            0x75.toByte(), 0x01.toByte(), // Report Size (1)
-            0x81.toByte(), 0x02.toByte(), // Input (Data, Var, Abs)
-            0x95.toByte(), 0x01.toByte(), // Report Count (1)
-            0x75.toByte(), 0x05.toByte(), // Report Size (5) padding
-            0x81.toByte(), 0x01.toByte(), // Input (Const)
-            0x05.toByte(), 0x01.toByte(), // Usage Page (Generic Desktop)
-            0x09.toByte(), 0x30.toByte(), // Usage (X)
-            0x09.toByte(), 0x31.toByte(), // Usage (Y)
-            0x09.toByte(), 0x38.toByte(), // Usage (Wheel)
-            0x15.toByte(), 0x81.toByte(), // Logical Min (-127)
-            0x25.toByte(), 0x7F.toByte(), // Logical Max (127)
-            0x75.toByte(), 0x08.toByte(), // Report Size (8)
-            0x95.toByte(), 0x03.toByte(), // Report Count (3)
-            0x81.toByte(), 0x06.toByte(), // Input (Data, Var, Rel)
-            0xC0.toByte(),                // End Collection
-            0xC0.toByte()                 // End Collection
+            0x09.toByte(), 0x01.toByte(),
+            0xA1.toByte(), 0x00.toByte(),
+            0x05.toByte(), 0x09.toByte(),
+            0x19.toByte(), 0x01.toByte(),
+            0x29.toByte(), 0x03.toByte(),
+            0x15.toByte(), 0x00.toByte(),
+            0x25.toByte(), 0x01.toByte(),
+            0x95.toByte(), 0x03.toByte(),
+            0x75.toByte(), 0x01.toByte(),
+            0x81.toByte(), 0x02.toByte(),
+            0x95.toByte(), 0x01.toByte(),
+            0x75.toByte(), 0x05.toByte(),
+            0x81.toByte(), 0x01.toByte(),
+            0x05.toByte(), 0x01.toByte(),
+            0x09.toByte(), 0x30.toByte(),
+            0x09.toByte(), 0x31.toByte(),
+            0x09.toByte(), 0x38.toByte(),
+            0x15.toByte(), 0x81.toByte(),
+            0x25.toByte(), 0x7F.toByte(),
+            0x75.toByte(), 0x08.toByte(),
+            0x95.toByte(), 0x03.toByte(),
+            0x81.toByte(), 0x06.toByte(),
+            0xC0.toByte(),
+            0xC0.toByte()
         )
     }
 }

@@ -33,11 +33,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Router
@@ -53,6 +58,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -73,6 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -104,10 +111,14 @@ fun ConnectScreen(
     requiredBtPermissions: Array<String>,
     enableBtIntent: Intent,
     discoverableIntent: Intent,
+    bluetoothSettingsIntent: Intent,
     onBtPermissionsResult: () -> Unit,
     onSelectMode: (ConnectionMode) -> Unit,
     onToggleWifiScan: () -> Unit,
     onToggleBtScan: () -> Unit,
+    onProbeWifiIp: (String) -> Unit,
+    onClearWifiDiagnostic: () -> Unit,
+    onClearBtError: () -> Unit,
     onConnectDevice: (TvDevice) -> Unit,
     onConnectManualWifi: (name: String, ip: String, port: String, mac: String) -> Unit,
     onSubmitPin: (String) -> Unit,
@@ -122,6 +133,7 @@ fun ConnectScreen(
     onSoundChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val scrollState = rememberScrollState()
     var guideExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -143,7 +155,6 @@ fun ConnectScreen(
         onBtPermissionsResult()
     }
 
-    // Pairing PIN dialog for Android TV Remote v2
     val pairingState = uiState.connectionState as? ConnectionState.PairingRequired
     if (pairingState != null) {
         PairingPinDialog(
@@ -168,7 +179,7 @@ fun ConnectScreen(
                 .fillMaxWidth()
                 .widthIn(max = 580.dp)
         ) {
-            // Hero Banner Card with generated living-room TV artwork
+            // Hero Banner Card
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -236,7 +247,6 @@ fun ConnectScreen(
                             )
                         }
 
-                        // Current connection badge
                         when (val conn = uiState.connectionState) {
                             is ConnectionState.Connected -> {
                                 Row(
@@ -246,11 +256,12 @@ fun ConnectScreen(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(50),
-                                        color = (if (conn.device.mode == ConnectionMode.BLUETOOTH) BluetoothBlue else WifiEmerald).copy(alpha = 0.2f),
+                                        color = (if (conn.device.mode == ConnectionMode.BLUETOOTH) BluetoothBlue else WifiEmerald).copy(alpha = 0.25f),
                                         border = BorderStroke(
                                             1.dp,
                                             if (conn.device.mode == ConnectionMode.BLUETOOTH) BluetoothBlue else WifiEmerald
-                                        )
+                                        ),
+                                        modifier = Modifier.weight(1f, fill = false)
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -267,6 +278,7 @@ fun ConnectScreen(
                                             )
                                         }
                                     }
+                                    Spacer(modifier = Modifier.width(8.dp))
                                     Surface(
                                         onClick = onDisconnect,
                                         shape = RoundedCornerShape(50),
@@ -341,7 +353,7 @@ fun ConnectScreen(
                 )
             }
 
-            // Mode-Specific Content
+            // Mode Panel
             AnimatedContent(
                 targetState = uiState.selectedConnectionMode,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
@@ -352,6 +364,8 @@ fun ConnectScreen(
                         uiState = uiState,
                         strings = strings,
                         onToggleScan = onToggleWifiScan,
+                        onProbeIp = onProbeWifiIp,
+                        onClearDiagnostic = onClearWifiDiagnostic,
                         onConnect = onConnectDevice,
                         onConnectManual = onConnectManualWifi
                     )
@@ -362,6 +376,10 @@ fun ConnectScreen(
                         onRequestPermission = { btPermissionLauncher.launch(requiredBtPermissions) },
                         onEnableBluetooth = { runCatching { btEnableLauncher.launch(enableBtIntent) } },
                         onMakeDiscoverable = { runCatching { btDiscoverableLauncher.launch(discoverableIntent) } },
+                        onOpenBluetoothSettings = {
+                            runCatching { context.startActivity(bluetoothSettingsIntent) }
+                        },
+                        onClearError = onClearBtError,
                         onToggleScan = onToggleBtScan,
                         onConnect = onConnectDevice
                     )
@@ -408,7 +426,7 @@ fun ConnectScreen(
                 }
             }
 
-            // Collapsible Setup Guide for Minister Smart Android TV
+            // Collapsible Setup Guide
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -491,7 +509,6 @@ fun ConnectScreen(
                         )
                     }
 
-                    // Language selector
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = strings.languageLabel,
@@ -511,7 +528,6 @@ fun ConnectScreen(
                         }
                     }
 
-                    // Theme selector
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = strings.themeLabel,
@@ -549,6 +565,8 @@ private fun WifiConnectionSection(
     uiState: RemoteUiState,
     strings: AppStrings,
     onToggleScan: () -> Unit,
+    onProbeIp: (String) -> Unit,
+    onClearDiagnostic: () -> Unit,
     onConnect: (TvDevice) -> Unit,
     onConnectManual: (String, String, String, String) -> Unit
 ) {
@@ -556,13 +574,14 @@ private fun WifiConnectionSection(
     var ipAddress by rememberSaveable { mutableStateOf("") }
     var port by rememberSaveable { mutableStateOf("6466") }
     var macAddress by rememberSaveable { mutableStateOf("") }
+    var showManual by rememberSaveable { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Auto-Discovery Card
+        // Upgraded Smart Wi-Fi Scanner Card (NSD + SSDP + /24 Subnet Scan)
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, WifiEmerald.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, WifiEmerald.copy(alpha = 0.45f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -576,7 +595,7 @@ private fun WifiConnectionSection(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = strings.discoveredDevices,
+                            text = if (strings.isBn) "স্মার্ট Wi-Fi অটো স্ক্যান" else "Smart Wi-Fi Auto Scan",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -585,7 +604,7 @@ private fun WifiConnectionSection(
                         Text(
                             text = ipText,
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-                            color = if (uiState.localIp != null) WifiEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (uiState.localIp != null) WifiEmerald else MinisterCrimson
                         )
                     }
 
@@ -615,11 +634,37 @@ private fun WifiConnectionSection(
                     }
                 }
 
-                if (uiState.wifiScanning && uiState.wifiDiscovered.isEmpty()) {
-                    Text(
-                        text = strings.scanning,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = WifiEmerald
+                // Live scan progress bar
+                if (uiState.wifiScanning) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = { uiState.wifiScanProgress.coerceIn(0.02f, 1f) },
+                            color = WifiEmerald,
+                            trackColor = WifiEmerald.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                        Text(
+                            text = if (strings.isBn) {
+                                "Wi-Fi নেটওয়ার্কে সব Smart TV খোঁজা হচ্ছে... ${(uiState.wifiScanProgress * 100).toInt()}%"
+                            } else {
+                                "Scanning entire Wi-Fi network... ${(uiState.wifiScanProgress * 100).toInt()}%"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WifiEmerald
+                        )
+                    }
+                }
+
+                // Inline Diagnostic Banner
+                if (!uiState.wifiDiagnostic.isNullOrBlank()) {
+                    StatusInfoBanner(
+                        message = uiState.wifiDiagnostic,
+                        accent = if (uiState.wifiDiagnostic.contains("পাওয়া গেছে!")) WifiEmerald else Color(0xFFF59E0B),
+                        isError = !uiState.wifiDiagnostic.contains("পাওয়া গেছে!"),
+                        onDismiss = onClearDiagnostic
                     )
                 }
 
@@ -643,92 +688,150 @@ private fun WifiConnectionSection(
             }
         }
 
-        // Manual IP Connect Card
+        // Collapsible Manual IP + Quick Diagnostic Probe
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(16.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Router, null, tint = WifiEmerald, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = strings.manualIpTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-
-                OutlinedTextField(
-                    value = tvName,
-                    onValueChange = { tvName = it },
-                    label = { Text(strings.tvNameLabel) },
-                    singleLine = true,
-                    colors = outlinedFieldColors(WifiEmerald),
-                    shape = RoundedCornerShape(14.dp),
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("manual_tv_name_input")
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = ipAddress,
-                        onValueChange = { ipAddress = it },
-                        label = { Text(strings.ipLabel) },
-                        placeholder = { Text("192.168.0.105") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = outlinedFieldColors(WifiEmerald),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(2f)
-                            .testTag("manual_ip_input")
-                    )
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                        label = { Text(strings.portLabel) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = outlinedFieldColors(WifiEmerald),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("manual_port_input")
-                    )
-                }
-
-                OutlinedTextField(
-                    value = macAddress,
-                    onValueChange = { macAddress = it },
-                    label = { Text(strings.macLabel) },
-                    placeholder = { Text("AA:BB:CC:DD:EE:FF") },
-                    singleLine = true,
-                    colors = outlinedFieldColors(WifiEmerald),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("manual_mac_input")
-                )
-
-                Button(
-                    onClick = { onConnectManual(tvName, ipAddress, port, macAddress) },
-                    colors = ButtonDefaults.buttonColors(containerColor = WifiEmerald),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("manual_wifi_connect_button")
+                        .height(54.dp)
+                        .clickable { showManual = !showManual }
+                        .padding(horizontal = 16.dp)
+                        .testTag("manual_ip_toggle")
                 ) {
-                    Icon(Icons.Rounded.Wifi, null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(strings.connectBtn, style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Router, null, tint = WifiEmerald, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = strings.manualIpTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showManual) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(visible = showManual) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = WifiEmerald.copy(alpha = 0.08f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Info, null, tint = WifiEmerald, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (strings.isBn) {
+                                        "IP কোথায় পাবেন: টিভির Settings → Network & Internet → আপনার Wi-Fi-তে ক্লিক করলেই IP address দেখতে পাবেন। (QR কোড লাগে না!)"
+                                    } else {
+                                        "Where to find IP: TV Settings → Network & Internet → Tap connected Wi-Fi → IP address. (No QR code needed!)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = tvName,
+                            onValueChange = { tvName = it },
+                            label = { Text(strings.tvNameLabel) },
+                            singleLine = true,
+                            colors = outlinedFieldColors(WifiEmerald),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("manual_tv_name_input")
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = ipAddress,
+                                onValueChange = { ipAddress = it },
+                                label = { Text(strings.ipLabel) },
+                                placeholder = { Text("192.168.0.105") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = outlinedFieldColors(WifiEmerald),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(2f)
+                                    .testTag("manual_ip_input")
+                            )
+                            OutlinedTextField(
+                                value = port,
+                                onValueChange = { port = it.filter { ch -> ch.isDigit() } },
+                                label = { Text(strings.portLabel) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = outlinedFieldColors(WifiEmerald),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("manual_port_input")
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = macAddress,
+                            onValueChange = { macAddress = it },
+                            label = { Text(strings.macLabel) },
+                            placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                            singleLine = true,
+                            colors = outlinedFieldColors(WifiEmerald),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("manual_mac_input")
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = { onProbeIp(ipAddress) },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, WifiEmerald.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("manual_ip_test_button")
+                            ) {
+                                Icon(Icons.Rounded.NetworkCheck, null, tint = WifiEmerald, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (strings.isBn) "টেস্ট করুন" else "Test IP")
+                            }
+                            Button(
+                                onClick = { onConnectManual(tvName, ipAddress, port, macAddress) },
+                                colors = ButtonDefaults.buttonColors(containerColor = WifiEmerald),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1.2f)
+                                    .height(50.dp)
+                                    .testTag("manual_wifi_connect_button")
+                            ) {
+                                Icon(Icons.Rounded.Wifi, null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(strings.connectBtn, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -742,11 +845,12 @@ private fun BluetoothConnectionSection(
     onRequestPermission: () -> Unit,
     onEnableBluetooth: () -> Unit,
     onMakeDiscoverable: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onClearError: () -> Unit,
     onToggleScan: () -> Unit,
     onConnect: (TvDevice) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Permission prompt if needed
         if (!uiState.btHasPermissions) {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -817,83 +921,140 @@ private fun BluetoothConnectionSection(
             }
         }
 
-        // HID Status & Discoverable Action Card
+        // One-Tap Bluetooth Action Card
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, BluetoothBlue.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, BluetoothBlue.copy(alpha = 0.45f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.padding(16.dp)
             ) {
-                val hidText = when (uiState.btHidStatus) {
-                    HidProfileStatus.READY -> strings.hidReady
-                    HidProfileStatus.INITIALIZING -> strings.hidInitializing
-                    HidProfileStatus.UNAVAILABLE -> strings.hidUnavailable
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val hidText = when (uiState.btHidStatus) {
+                        HidProfileStatus.READY -> strings.hidReady
+                        HidProfileStatus.INITIALIZING -> strings.hidInitializing
+                        HidProfileStatus.UNAVAILABLE -> strings.hidUnavailable
+                    }
+                    val hidColor = when (uiState.btHidStatus) {
+                        HidProfileStatus.READY -> WifiEmerald
+                        HidProfileStatus.INITIALIZING -> Color(0xFFF59E0B)
+                        HidProfileStatus.UNAVAILABLE -> MinisterCrimson
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(hidColor)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = hidText,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenBluetoothSettings,
+                        modifier = Modifier.testTag("bt_open_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = "Bluetooth Settings",
+                            tint = BluetoothBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-                val hidColor = when (uiState.btHidStatus) {
-                    HidProfileStatus.READY -> WifiEmerald
-                    HidProfileStatus.INITIALIZING -> Color(0xFFF59E0B)
-                    HidProfileStatus.UNAVAILABLE -> MinisterCrimson
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(hidColor)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = hidText,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
+
+                // Inline error / hint banner
+                if (!uiState.btError.isNullOrBlank()) {
+                    StatusInfoBanner(
+                        message = uiState.btError,
+                        accent = MinisterCrimson,
+                        isError = true,
+                        onDismiss = onClearError
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = onMakeDiscoverable,
-                        enabled = uiState.btHasPermissions && uiState.btEnabled,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, BluetoothBlue.copy(alpha = 0.6f)),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("bt_discoverable_button")
-                    ) {
-                        Icon(Icons.Rounded.Visibility, null, tint = BluetoothBlue, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
+                // Primary big Scan button
+                Button(
+                    onClick = onToggleScan,
+                    enabled = uiState.btHasPermissions && uiState.btEnabled,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (uiState.btScanning) MaterialTheme.colorScheme.surfaceContainerHighest else BluetoothBlue
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("bt_scan_button")
+                ) {
+                    if (uiState.btScanning) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BluetoothBlue)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(strings.stopScan, color = MaterialTheme.colorScheme.onSurface)
+                    } else {
+                        Icon(Icons.Rounded.BluetoothSearching, null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = strings.makeDiscoverable,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = if (strings.isBn) "কাছের টিভি খুঁজুন ও কানেক্ট করুন" else "Search & Connect Nearby TV",
+                            style = MaterialTheme.typography.labelLarge
                         )
                     }
-                    Button(
-                        onClick = onToggleScan,
-                        enabled = uiState.btHasPermissions && uiState.btEnabled,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (uiState.btScanning) MaterialTheme.colorScheme.surfaceContainerHighest else BluetoothBlue
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("bt_scan_button")
-                    ) {
-                        if (uiState.btScanning) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BluetoothBlue)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(strings.stopScan, color = MaterialTheme.colorScheme.onSurface)
-                        } else {
-                            Icon(Icons.Rounded.BluetoothSearching, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(strings.scanDevices, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                }
+
+                OutlinedButton(
+                    onClick = onMakeDiscoverable,
+                    enabled = uiState.btHasPermissions && uiState.btEnabled,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, BluetoothBlue.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("bt_discoverable_button")
+                ) {
+                    Icon(Icons.Rounded.Visibility, null, tint = BluetoothBlue, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(strings.makeDiscoverable)
+                }
+            }
+        }
+
+        // Nearby Discovered Devices (shown above paired during scanning so users see fresh hits immediately)
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(16.dp)
+            ) {
+                Text(strings.nearbyDevices, style = MaterialTheme.typography.titleMedium)
+                if (uiState.btDiscovered.isEmpty()) {
+                    Text(
+                        text = if (uiState.btScanning) strings.scanning else strings.noNearbyBt,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uiState.btScanning) BluetoothBlue else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    uiState.btDiscovered.forEachIndexed { idx, tv ->
+                        DeviceRowCard(
+                            device = tv,
+                            isConnected = (uiState.connectionState as? ConnectionState.Connected)?.device?.address == tv.address,
+                            strings = strings,
+                            tagPrefix = "bt_nearby_$idx",
+                            onConnect = { onConnect(tv) }
+                        )
                     }
                 }
             }
@@ -930,36 +1091,48 @@ private fun BluetoothConnectionSection(
                 }
             }
         }
+    }
+}
 
-        // Nearby Discovered Devices
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth()
+@Composable
+private fun StatusInfoBanner(
+    message: String,
+    accent: Color,
+    isError: Boolean,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = accent.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(16.dp)
-            ) {
-                Text(strings.nearbyDevices, style = MaterialTheme.typography.titleMedium)
-                if (uiState.btDiscovered.isEmpty()) {
-                    Text(
-                        text = if (uiState.btScanning) strings.scanning else strings.noNearbyBt,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (uiState.btScanning) BluetoothBlue else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    uiState.btDiscovered.forEachIndexed { idx, tv ->
-                        DeviceRowCard(
-                            device = tv,
-                            isConnected = (uiState.connectionState as? ConnectionState.Connected)?.device?.address == tv.address,
-                            strings = strings,
-                            tagPrefix = "bt_nearby_$idx",
-                            onConnect = { onConnect(tv) }
-                        )
-                    }
-                }
+            Icon(
+                imageVector = if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
@@ -1013,11 +1186,19 @@ private fun DeviceRowCard(
     onDelete: (() -> Unit)? = null,
     onWake: (() -> Unit)? = null
 ) {
-    val accent = if (device.mode == ConnectionMode.BLUETOOTH) BluetoothBlue else WifiEmerald
+    val accent = when {
+        device.mode == ConnectionMode.BLUETOOTH -> BluetoothBlue
+        device.supportsRemoteV2 -> WifiEmerald
+        else -> Color(0xFFF59E0B)
+    }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, if (isConnected) accent else MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isConnected || device.isTvLikely) accent.copy(alpha = if (isConnected) 1f else 0.45f)
+            else MaterialTheme.colorScheme.outlineVariant
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -1034,7 +1215,11 @@ private fun DeviceRowCard(
                     .background(accent.copy(alpha = 0.16f))
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Tv,
+                    imageVector = if (device.mode == ConnectionMode.BLUETOOTH && !device.isTvLikely) {
+                        Icons.Rounded.Bluetooth
+                    } else {
+                        Icons.Rounded.Tv
+                    },
                     contentDescription = null,
                     tint = accent,
                     modifier = Modifier.size(20.dp)
@@ -1051,8 +1236,11 @@ private fun DeviceRowCard(
                 )
                 Text(
                     text = buildString {
-                        append(if (device.mode == ConnectionMode.BLUETOOTH) "Bluetooth" else device.address)
+                        append(if (device.mode == ConnectionMode.BLUETOOTH) "BT" else device.address)
                         if (device.serviceType.isNotBlank()) append(" • ${device.serviceType}")
+                        if (device.openPorts.isNotEmpty() && device.mode == ConnectionMode.WIFI) {
+                            append(" (${device.openPorts.joinToString(",")})")
+                        }
                     },
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
