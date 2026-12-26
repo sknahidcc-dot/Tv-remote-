@@ -1,11 +1,9 @@
-<div align="center">
+# Minister TV Remote
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+বাংলাদেশি ব্র্যান্ড **Minister Smart Android TV**-এর জন্য Bluetooth ও Wi-Fi রিমোট কন্ট্রোল অ্যাপ।
 
-  <h1>Built with AI Studio</h2>
+## ফোন থেকে সরাসরি APK ডাউনলোড করুন (কম্পিউটার ছাড়াই)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+1. এই রিপোজিটরি GitHub-এ পুশ করার পর ২–৪ মিনিট অপেক্ষা করুন।
+2. উপরের **Releases** সেকশনে যান → **Minister-TV-Remote.apk** ফাইলে ট্যাপ করে সরাসরি ডাউনলোড ও ইনস্টল করুন।
+3. অথবা **Actions** → **Build Minister TV Remote APK** → সর্বশেষ সবুজ রান → **Artifacts** থেকে ডাউনলোড করুন।
